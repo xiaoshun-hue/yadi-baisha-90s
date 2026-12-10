@@ -1,0 +1,74 @@
+{
+  "_说明": "复制成 sync/config.json 再改。这里面只放接口地址和字段路径，绝不要写账号密码。",
+
+  "yadea": {
+    "vehicleId": "",
+    "_login": "把你在手机上抓到的登录请求原样填进来。body 里的手机号/密码用 {{PHONE}} / {{PASSWORD}} 占位。",
+    "login": {
+      "name": "login",
+      "method": "POST",
+      "url": "https://REPLACE-ME/api/login",
+      "headers": {
+        "content-type": "application/json",
+        "user-agent": "okhttp/4.9.0"
+      },
+      "body": {
+        "mobile": "{{PHONE}}",
+        "password": "{{PASSWORD}}"
+      },
+      "tokenPath": "data.token",
+      "extraPaths": {
+        "UID": "data.userId"
+      }
+    },
+    "calls": [
+      {
+        "name": "state",
+        "method": "GET",
+        "url": "https://REPLACE-ME/api/vehicle/status?sn={{SN}}",
+        "headers": {
+          "authorization": "Bearer {{TOKEN}}"
+        },
+        "map": {
+          "soc": "data.soc",
+          "voltageMv": { "path": "data.voltage", "scale": 1000 },
+          "odoKm": "data.mileage",
+          "speed": "data.speed",
+          "locked": "data.lockStatus",
+          "charging": "data.charging",
+          "lat": "data.lat",
+          "lon": "data.lng"
+        }
+      },
+      {
+        "name": "trips",
+        "method": "GET",
+        "url": "https://REPLACE-ME/api/vehicle/trips?pageNo=1&pageSize=20",
+        "headers": {
+          "authorization": "Bearer {{TOKEN}}"
+        },
+        "arrayPath": "data.list",
+        "map": {
+          "startedAt": "startTime",
+          "endedAt": "endTime",
+          "distanceKm": "distance",
+          "durationS": "duration",
+          "maxSpeed": "maxSpeed",
+          "socStart": "startSoc",
+          "socEnd": "endSoc"
+        }
+      }
+    ]
+  },
+
+  "vehicle": {
+    "_说明": "Supabase 里 vehicles 表那一行的 id（App 建车后可在 Table Editor 看到）",
+    "id": ""
+  },
+
+  "alerts": {
+    "lowSoc": 20,
+    "unlockedMin": 10,
+    "moveMeters": 50
+  }
+}

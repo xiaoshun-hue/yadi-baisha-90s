@@ -1,0 +1,43 @@
+name: 同步车辆数据
+
+# 每 15 分钟拉一次你自己账号里的车辆状态。
+# 公共仓库：日志里不会打印 token / 密码，但 config.json 会进仓库，所以里面绝不要放密钥。
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: yadi-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: 准备配置
+        run: |
+          if [ ! -f sync/config.json ]; then
+            echo "没有 sync/config.json，先用 example 跑（一定会失败，只为看报错）"
+            cp sync/config.example.json sync/config.json
+          fi
+
+      - name: 同步一次
+        env:
+          YADEA_PHONE: ${{ secrets.YADEA_PHONE }}
+          YADEA_PASSWORD: ${{ secrets.YADEA_PASSWORD }}
+          YADEA_TOKEN: ${{ secrets.YADEA_TOKEN }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          BARK_KEY: ${{ secrets.BARK_KEY }}
+        run: node sync/sync.mjs
