@@ -1,292 +1,370 @@
 #!/usr/bin/env node
 /**
- * 雅迪智行 → Supabase 同步器（路线 A：用你自己的账号拉你自己车的数据）
- *
- * 设计原则：
- *   1. 只读取，不下发任何控制命令；
- *   2. 接口地址、字段路径全部写在 config.json 里，接口改版只改配置不改代码；
- *   3. 默认 --dry 先把你账号返回的原始 JSON 打印出来，确认字段对上了再写库。
+ * 雅迪一代白鲨 90S · 云端同步器（路线 A：只读拉取自己智行账号的数据）
+ * ---------------------------------------------------------------
+ * 做什么：
+ *   1. 用你自己的雅迪智行账号登录云端（密码登录，不抓包、不改车）
+ *   2. 拉「绑定车辆实时快照」→ 写 Supabase 的 vehicles / vehicle_state / telemetry
+ *   3. 可选拉骑行轨迹 → 写 trips
+ * 不做什么：不下发任何控制指令，不改限速/动力/BMS，不刷固件。
  *
  * 用法：
- *   node sync.mjs --dry            只登录 + 调接口 + 打印原始 JSON，不写库
- *   node sync.mjs                  正式同步一次（写 vehicle_state / telemetry / trips / alerts）
- *   node sync.mjs --loop 300       本地常驻，每 300 秒跑一次
+ *   node sync/sync.mjs --dry          只打印云端原始 JSON，不写库（第一次一定先跑这个）
+ *   node sync/sync.mjs                同步一次
+ *   node sync/sync.mjs --loop 900     每 900 秒同步一次（本地常驻用）
+ *   node sync/sync.mjs --tracks       额外拉最近骑行记录写 trips
  *
- * 环境变量（GitHub Actions 里配 Secrets，不要写进仓库）：
- *   YADEA_PHONE / YADEA_PASSWORD   雅迪智行账号
- *   YADEA_TOKEN                    （可选）已抓到的长期 token，配了就不走登录
- *   SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY
- *   BARK_KEY                       （可选）Bark 推送 key
+ * 环境变量：
+ *   YADEA_ACCOUNT             智行账号（手机号）
+ *   YADEA_PASSWORD            智行密码
+ *   SUPABASE_URL              形如 https://xxxx.supabase.co
+ *   SUPABASE_SERVICE_ROLE_KEY 服务端密钥（只放 GitHub Secrets / 本地，别给前端）
+ *   YADEA_OWNER_ID            可选：车辆归属用户 UUID（只有一辆车时可省略）
  */
 
-import fs from 'node:fs';
-import path from 'node:path';
+import crypto from 'node:crypto';
 
-const argv = process.argv.slice(2);
-const DRY = argv.includes('--dry');
-const loopIdx = argv.indexOf('--loop');
-const LOOP = loopIdx >= 0 ? Number(argv[loopIdx + 1] || 300) : 0;
+const API_USER = 'https://tspapph5.yadeaiot.com.cn/prod-api/user';
+const API_WG = 'https://tspapph5.yadeaiot.com.cn/prod-wg/api/app';
+const APP_ID = 'cfb00038ddac4c9ebc85821694bbd3fa';
+const SECRET = Buffer.from('RFC1J02e116b45a0', 'utf8'); // AES-128-ECB key（H5 前端内置）
+const UA = 'YadeaApp/7.3.0';
+const CODE_OK = '000000';
 
-const CONFIG_PATH = process.env.SYNC_CONFIG || path.join(process.cwd(), 'sync', 'config.json');
+const ARGS = process.argv.slice(2);
+const DRY = ARGS.includes('--dry');
+const WITH_TRACKS = ARGS.includes('--tracks');
+const LOOP_IDX = ARGS.indexOf('--loop');
+const LOOP_SEC = LOOP_IDX >= 0 ? Number(ARGS[LOOP_IDX + 1] || 900) : 0;
 
-if (!fs.existsSync(CONFIG_PATH)) {
-  console.error(`找不到配置：${CONFIG_PATH}\n先复制 sync/config.example.json 成 sync/config.json 再改。`);
-  process.exit(1);
+const { YADEA_ACCOUNT, YADEA_PASSWORD, SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY } = process.env;
+let OWNER_ID = process.env.YADEA_OWNER_ID || '';
+
+const log = (...a) => console.log(new Date().toISOString().slice(0, 19).replace('T', ' '), ...a);
+
+/* ---------------- 雅迪云端：加密与签名 ---------------- */
+
+function aesEncrypt(plain) {
+  const c = crypto.createCipheriv('aes-128-ecb', SECRET, null);
+  return Buffer.concat([c.update(plain, 'utf8'), c.final()]).toString('base64');
 }
-const cfg = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
 
-/* ---------- 小工具 ---------- */
-const env = k => process.env[k] || '';
-const get = (obj, p) => {
-  if (!p) return undefined;
-  return String(p).split('.').reduce((o, k) => (o == null ? undefined : o[k]), obj);
-};
-const tpl = (s, vars) =>
-  String(s).replace(/\{\{(\w+)\}\}/g, (_, k) => (vars[k] == null ? '' : String(vars[k])));
-const num = v => {
-  if (v === null || v === undefined || v === '') return null;
+function aesDecrypt(text) {
+  const raw = Buffer.from(decodeURIComponent(String(text).trim()), 'base64');
+  const d = crypto.createDecipheriv('aes-128-ecb', SECRET, null);
+  return Buffer.concat([d.update(raw), d.final()]).toString('utf8');
+}
+
+async function yadeaRequest(method, url, { json, headers } = {}) {
+  const res = await fetch(url, {
+    method,
+    headers: { 'User-Agent': UA, ...(json ? { 'Content-Type': 'application/json' } : {}), ...headers },
+    body: json ? JSON.stringify(json) : undefined,
+  });
+  const text = await res.text();
+  let body;
+  try {
+    body = JSON.parse(aesDecrypt(text)); // 云端响应体是 AES 密文
+  } catch {
+    try {
+      body = JSON.parse(text);
+    } catch {
+      throw new Error(`无法解析响应 (HTTP ${res.status})：${text.slice(0, 160)}`);
+    }
+  }
+  const code = String(body.code ?? '');
+  if (code === CODE_OK) return 'data' in body ? body.data : body;
+  const err = new Error(`[${code}] ${String(body.msg ?? '').slice(0, 160)}`);
+  err.code = code;
+  throw err;
+}
+
+/* ---------------- 登录（token 复用，避免把手机 App 顶下线） ---------------- */
+
+async function login() {
+  if (!YADEA_ACCOUNT || !YADEA_PASSWORD) throw new Error('缺少 YADEA_ACCOUNT / YADEA_PASSWORD');
+  const data = await yadeaRequest('POST', `${API_USER}/loginByPassword`, {
+    json: { account: YADEA_ACCOUNT, password: YADEA_PASSWORD, appType: 1, accountType: 1 },
+  });
+  if (!data?.token) throw new Error('登录成功但没有拿到 token');
+  return data.token;
+}
+
+/** 车辆接口要三个头，参数只放进 gatewaySign（URL 与 body 一律留空） */
+async function wgCall(method, path, params = {}, token) {
+  const ts = Date.now();
+  const sign = aesEncrypt(`gatewayTimestamp=${ts}&json=${JSON.stringify(params)}`);
+  return yadeaRequest(method, `${API_WG}${path}`, {
+    headers: {
+      gatewayAppId: APP_ID,
+      gatewayTimestamp: String(ts),
+      gatewaySign: sign,
+      'Content-Type': 'application/x-www-form-urlencoded;charset=utf-8',
+      Authorization: `Bearer ${token}`,
+    },
+  });
+}
+
+/* ---------------- Supabase（只走 REST，service_role 直写） ---------------- */
+
+function sbHeaders(extra = {}) {
+  if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
+    throw new Error('缺少 SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY');
+  }
+  return {
+    apikey: SUPABASE_SERVICE_ROLE_KEY,
+    Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
+    'Content-Type': 'application/json',
+    ...extra,
+  };
+}
+
+async function sb(pathAndQuery, { method = 'GET', body, prefer } = {}) {
+  const res = await fetch(`${SUPABASE_URL.replace(/\/$/, '')}/rest/v1/${pathAndQuery}`, {
+    method,
+    headers: sbHeaders(prefer ? { Prefer: prefer } : {}),
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const text = await res.text();
+  if (!res.ok) throw new Error(`Supabase ${method} ${pathAndQuery} → ${res.status} ${text.slice(0, 200)}`);
+  return text ? JSON.parse(text) : null;
+}
+
+async function loadToken() {
+  try {
+    const rows = await sb('sync_state?key=eq.yadea_token&select=value');
+    return rows?.[0]?.value || '';
+  } catch (e) {
+    log('读取 token 缓存失败（不影响同步，只是每次都会重新登录）：', e.message.slice(0, 120));
+    return '';
+  }
+}
+
+async function saveToken(token) {
+  try {
+    await sb('sync_state', {
+      method: 'POST',
+      body: { key: 'yadea_token', value: token, updated_at: new Date().toISOString() },
+      prefer: 'resolution=merge-duplicates,return=minimal',
+    });
+  } catch (e) {
+    log('写入 token 缓存失败（不影响同步）：', e.message.slice(0, 120));
+  }
+}
+
+/* ---------------- 字段映射（云端字段名以实测为准，取不到就留空） ---------------- */
+
+const num = (v) => {
   const n = Number(v);
   return Number.isFinite(n) ? n : null;
 };
-const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
+const pick = (o, ...keys) => {
+  for (const k of keys) if (o && o[k] !== undefined && o[k] !== null && o[k] !== '') return o[k];
+  return null;
+};
+const toDate = (v) => {
+  if (!v) return null;
+  if (typeof v === 'number') return new Date(v);
+  const s = String(v).replace(' ', 'T');
+  return new Date(/(Z|[+-]\d\d:\d\d)$/.test(s) ? s : `${s}+08:00`);
+};
 
-/* ---------- 字段抽取：支持 "a.b.c" 或 { path, scale } ---------- */
-function pick(obj, spec) {
-  if (spec == null) return null;
-  if (typeof spec === 'string') return get(obj, spec);
-  const v = get(obj, spec.path);
-  if (spec.scale != null) {
-    const n = num(v);
-    return n === null ? null : n * Number(spec.scale);
-  }
-  return v;
-}
-function pickBool(obj, spec) {
-  const v = pick(obj, spec);
-  if (v === null || v === undefined) return null;
-  if (typeof v === 'boolean') return v;
-  if (typeof v === 'number') return v === 1;
-  return ['1', 'true', 'locked', 'yes', 'on'].includes(String(v).toLowerCase());
-}
-
-/* ---------- 智行接口调用 ---------- */
-async function call(spec, vars) {
-  const url = tpl(spec.url, vars);
-  const headers = {};
-  for (const [k, v] of Object.entries(spec.headers || {})) headers[k] = tpl(v, vars);
-  const init = { method: spec.method || 'GET', headers };
-  if (spec.body) {
-    headers['content-type'] = headers['content-type'] || 'application/json';
-    init.body = JSON.stringify(
-      typeof spec.body === 'string' ? JSON.parse(tpl(spec.body, vars)) : JSON.parse(tpl(JSON.stringify(spec.body), vars))
-    );
-  }
-  const res = await fetch(url, init);
-  const text = await res.text();
-  let json = null;
-  try { json = text ? JSON.parse(text) : null; } catch { json = null; }
-  if (!res.ok) {
-    throw new Error(`${spec.name || 'call'} ${res.status} ${text.slice(0, 200)}`);
-  }
-  return json;
+function mapBike(bike, real) {
+  real = real || {};
+  // 快照里的 updateTime 可能是很久以前（车休眠时不再上报），GPS 最后一次定位时间更接近真实活动
+  const seen = toDate(pick(real, 'gpsLocationTime', 'collectTime') || pick(bike, 'updateTime', 'lastUpdateTime'));
+  const fresh = seen && Date.now() - seen.getTime() < 30 * 60 * 1000;
+  const volt = num(pick(real, 'volt', 'voltage'));
+  const cur = num(pick(real, 'cur', 'current'));
+  const socv = num(pick(real, 'soc1')) ?? num(pick(bike, 'soc1', 'soc'));
+  return {
+    vin: String(pick(bike, 'vin', 'frameNo') || pick(real, 'vin') || ''),
+    name: pick(bike, 'bikeNickName', 'bikeName', 'nickName', 'name') || '白鲨 90S',
+    soc: socv,
+    range_km: num(pick(real, 'remMileage')) ?? num(pick(bike, 'remMileage')),
+    odo_km: num(pick(real, 'totalMileage')) ?? num(pick(bike, 'totalMileage')),
+    voltage_mv: volt === null ? null : Math.round(volt * 1000),
+    current_ma: cur === null ? null : Math.round(cur * 1000),
+    battery_temp_c: num(pick(real, 'temp', 'batteryTemp')),
+    speed_kmh: num(pick(real, 'speed')),
+    locked: null, // 云端 lockStatus 语义未验证，先不猜，避免看板显示错误状态
+    charging: cur !== null ? cur < -0.2 : false, // 电流为负视为充电中（实测 cur=0 为静置）
+    online_state: fresh ? 'cloud' : 'offline',
+    last_seen_at: seen ? seen.toISOString() : null,
+    raw: { bike, real },
+  };
 }
 
-async function login() {
-  const tokenEnv = env('YADEA_TOKEN');
-  if (tokenEnv) {
-    log('使用环境变量里的 YADEA_TOKEN');
-    return { TOKEN: tokenEnv, PHONE: env('YADEA_PHONE'), PASSWORD: '' };
-  }
-  const vars = { PHONE: env('YADEA_PHONE'), PASSWORD: env('YADEA_PASSWORD'), TOKEN: '' };
-  if (!vars.PHONE || !vars.PASSWORD) throw new Error('缺少 YADEA_PHONE / YADEA_PASSWORD');
-  const j = await call({ ...cfg.yadea.login, name: 'login' }, vars);
-  const token = get(j, cfg.yadea.login.tokenPath || 'data.token');
-  if (!token) throw new Error(`登录成功但取不到 token（tokenPath=${cfg.yadea.login.tokenPath}）`);
-  log('登录成功，token 长度', String(token).length);
-  const extra = { TOKEN: token, PHONE: vars.PHONE, PASSWORD: '' };
-  for (const [k, p] of Object.entries(cfg.yadea.login.extraPaths || {})) extra[k] = get(j, p);
-  return extra;
-}
+/* ---------------- 落库 ---------------- */
 
-/* ---------- Supabase ---------- */
-const SB = () => env('SUPABASE_URL').replace(/\/+$/, '');
-const SKEY = () => env('SUPABASE_SERVICE_ROLE_KEY');
-
-async function sb(pathAndQuery, opt = {}) {
-  const res = await fetch(`${SB()}/rest/v1/${pathAndQuery}`, {
-    method: opt.method || 'GET',
-    headers: {
-      apikey: SKEY(),
-      authorization: `Bearer ${SKEY()}`,
-      'content-type': 'application/json',
-      ...(opt.prefer ? { prefer: opt.prefer } : {}),
-    },
-    body: opt.body ? JSON.stringify(opt.body) : undefined,
-  });
-  const text = await res.text();
-  let json = null;
-  try { json = text ? JSON.parse(text) : null; } catch { /* 非 JSON */ }
-  if (!res.ok) throw new Error(`Supabase ${res.status} ${text.slice(0, 300)}`);
-  return json;
-}
-
-/* ---------- 告警 ---------- */
-async function pushAlert(a) {
-  const { vehicle_id, kind, level, title, body, lat, lon } = a;
-  const since = new Date(Date.now() - 30 * 60e3).toISOString();
-  const dup = await sb(
-    `alerts?vehicle_id=eq.${vehicle_id}&kind=eq.${kind}&occurred_at=gte.${since}&select=id&limit=1`
-  );
-  if (dup && dup.length) { log('告警去重，跳过', kind); return; }
-
-  await sb('alerts', {
-    method: 'POST',
-    prefer: 'return=minimal',
-    body: { vehicle_id, kind, level, title, body, lat, lon, occurred_at: new Date().toISOString() },
-  });
-  log('已写告警', kind, title);
-
-  const key = env('BARK_KEY');
-  if (key) {
-    const u = `https://api.day.app/${encodeURIComponent(key)}/${encodeURIComponent(title)}/${encodeURIComponent(body || '')}?group=yadi&level=${level === 'critical' ? 'critical' : 'active'}`;
-    try { await fetch(u); log('Bark 已推送'); } catch (e) { log('Bark 推送失败', e.message); }
-  }
-}
-
-/* ---------- 单轮同步 ---------- */
-async function once() {
-  const vars = await login();
-  if (cfg.yadea.vehicleId) vars.VEHICLE_ID = cfg.yadea.vehicleId;
-
-  const collected = {};
-  for (const spec of cfg.yadea.calls || []) {
-    try {
-      const j = await call(spec, vars);
-      collected[spec.name] = j;
-      if (DRY) {
-        log(`--- ${spec.name} ---`);
-        console.log(JSON.stringify(j, null, 2).slice(0, 4000));
-      }
-    } catch (e) {
-      log(`调用 ${spec.name} 失败：${e.message}`);
-    }
-  }
-  if (DRY) { log('dry 模式：以上为原始返回，未写库'); return; }
-
-  const vehicleId = cfg.vehicle.id;
-  if (!vehicleId) throw new Error('config.vehicle.id 未配置');
-
-  /* 状态 */
-  const stSpec = (cfg.yadea.calls || []).find(c => c.name === 'state');
-  const rawState = collected.state;
-  if (stSpec && rawState) {
-    const m = stSpec.map || {};
-    const soc = num(pick(rawState, m.soc));
-    const vm = num(pick(rawState, m.voltageMv));
-    const odo = num(pick(rawState, m.odoKm));
-    const lat = num(pick(rawState, m.lat));
-    const lon = num(pick(rawState, m.lon));
-    const locked = pickBool(rawState, m.locked);
-    const charging = pickBool(rawState, m.charging);
-    const speed = num(pick(rawState, m.speed));
-    const now = new Date().toISOString();
-
-    const prevRows = await sb(`vehicle_state?vehicle_id=eq.${vehicleId}&select=*`);
-    const prev = (prevRows && prevRows[0]) || null;
-
-    await sb('vehicle_state', {
-      method: 'POST',
-      prefer: 'resolution=merge-duplicates,return=minimal',
-      body: {
-        vehicle_id: vehicleId,
-        online_state: 'cloud',
-        soc, voltage_mv: vm == null ? null : Math.round(vm),
-        odo_km: odo, speed_kmh: speed, locked, charging,
-        last_seen_at: now, updated_at: now, source: 'route_a',
-        raw: Object.assign({}, rawState, { lat, lon }),
-      },
-    });
-
-    await sb('telemetry', {
-      method: 'POST',
+async function ensureVehicle(m) {
+  const found = await sb(`vehicles?sn=eq.${encodeURIComponent(m.vin)}&select=id,owner_id`);
+  if (found?.length) return found[0];
+  // 先在 App 里手工建过车（没填车架号）时，直接认领那一辆，避免出现两台车
+  const blank = await sb('vehicles?sn=is.null&select=id,owner_id&order=created_at.asc&limit=1');
+  if (blank?.length) {
+    const row = blank[0];
+    await sb(`vehicles?id=eq.${row.id}`, {
+      method: 'PATCH',
+      body: { sn: m.vin, name: m.name, model: '雅迪 一代白鲨 90S', updated_at: new Date().toISOString() },
       prefer: 'return=minimal',
-      body: {
-        vehicle_id: vehicleId, ts: now, soc,
-        voltage_mv: vm == null ? null : Math.round(vm),
-        speed_kmh: speed, odo_km: odo, locked, charging,
-        source: 'route_a', raw: null,
-      },
     });
-    log('已写状态', { soc, vm, odo, locked, charging });
-
-    /* 规则：低电量 / 忘锁车 / 异动 / 充电完成 */
-    const th = cfg.alerts || {};
-    if (soc != null && soc <= (th.lowSoc || 20)) {
-      await pushAlert({ vehicle_id: vehicleId, kind: 'low_battery', level: 'warn', title: '低电量提醒', body: `电量 ${soc}%，记得找地方充电`, lat, lon });
-    }
-    if (locked === false) {
-      const since = prev && prev.locked === false && prev.updated_at ? Date.parse(prev.updated_at) : Date.now();
-      if (Date.now() - since >= (th.unlockedMin || 10) * 60e3) {
-        await pushAlert({ vehicle_id: vehicleId, kind: 'unlocked_too_long', level: 'warn', title: '忘锁车提醒', body: `已经 ${th.unlockedMin || 10} 分钟以上没上锁`, lat, lon });
-      }
-    }
-    if (locked === true && lat != null && lon != null && prev && prev.raw && prev.raw.lat != null && prev.raw.lon != null) {
-      const dist = haversine(prev.raw.lat, prev.raw.lon, lat, lon);
-      if (dist >= (th.moveMeters || 50)) {
-        await pushAlert({ vehicle_id: vehicleId, kind: 'moved', level: 'critical', title: '异动告警', body: `上锁状态下位置偏移 ${Math.round(dist)} m`, lat, lon });
-      }
-    }
-    if (prev && prev.charging === true && charging === false && soc != null && prev.soc != null && soc > prev.soc) {
-      await pushAlert({ vehicle_id: vehicleId, kind: 'charge_done', level: 'info', title: '充电完成', body: `${prev.soc}% → ${soc}%`, lat: null, lon: null });
-    }
+    log('认领已有车辆记录，写入车架号', m.vin);
+    return row;
   }
+  if (!OWNER_ID) {
+    const p = await sb('profiles?select=id&limit=1');
+    OWNER_ID = p?.[0]?.id;
+    if (!OWNER_ID) throw new Error('库里还没有用户，请先在 App 里注册账号并建车');
+  }
+  const rows = await sb('vehicles', {
+    method: 'POST',
+    body: { owner_id: OWNER_ID, name: m.name, model: '雅迪 一代白鲨 90S', sn: m.vin },
+    prefer: 'return=representation',
+  });
+  log('新建车辆记录', m.vin, rows?.[0]?.id);
+  return rows[0];
+}
 
-  /* 行程 */
-  const trSpec = (cfg.yadea.calls || []).find(c => c.name === 'trips');
-  const rawTrips = collected.trips;
-  if (trSpec && rawTrips) {
-    const arr = trSpec.arrayPath ? get(rawTrips, trSpec.arrayPath) : rawTrips;
-    const list = Array.isArray(arr) ? arr : [];
-    const m = trSpec.map || {};
-    let added = 0;
-    for (const t of list.slice(0, 30)) {
-      const startedAt = pick(t, m.startedAt);
-      if (!startedAt) continue;
-      const iso = new Date(String(startedAt).length <= 10 ? Number(startedAt) : startedAt).toISOString();
-      const exists = await sb(`trips?vehicle_id=eq.${vehicleId}&started_at=eq.${encodeURIComponent(iso)}&select=id&limit=1`);
-      if (exists && exists.length) continue;
+async function writeState(vehicleId, m) {
+  const state = {
+    vehicle_id: vehicleId,
+    online_state: m.online_state,
+    soc: m.soc === null ? null : Math.max(0, Math.min(100, Math.round(m.soc))),
+    voltage_mv: m.voltage_mv,
+    current_ma: m.current_ma,
+    speed_kmh: m.speed_kmh,
+    odo_km: m.odo_km,
+    range_km: m.range_km,
+    battery_temp_c: m.battery_temp_c,
+    locked: m.locked,
+    charging: m.charging,
+    last_seen_at: m.last_seen_at,
+    source: 'route_a',
+    raw: m.raw,
+    updated_at: new Date().toISOString(),
+  };
+  await sb('vehicle_state', { method: 'POST', body: state, prefer: 'resolution=merge-duplicates,return=minimal' });
+  await sb('telemetry', {
+    method: 'POST',
+    body: [{
+      vehicle_id: vehicleId,
+      ts: new Date().toISOString(),
+      soc: state.soc,
+      voltage_mv: m.voltage_mv,
+      current_ma: m.current_ma,
+      speed_kmh: m.speed_kmh,
+      odo_km: m.odo_km,
+      temp_c: m.battery_temp_c,
+      locked: m.locked,
+      charging: m.charging,
+      source: 'route_a',
+      raw: m.raw,
+    }],
+    prefer: 'return=minimal',
+  });
+  return state;
+}
+
+async function syncTracks(vehicleId, vin, token) {
+  const data = await wgCall('GET', '/vehicle-base/track-ride-detail/page-list',
+    { vin, metricType: 0, current: 1, size: 30, type: 1 }, token);
+  let n = 0;
+  for (const day of data?.records || []) {
+    for (const seg of day.trackRideQueryVOList || []) {
+      const km = num(seg.mileage);
+      if (!km) continue;
+      const started = toDate(seg.startTime);
+      const ended = toDate(seg.endTime);
       await sb('trips', {
-        method: 'POST', prefer: 'return=minimal',
-        body: {
-          vehicle_id: vehicleId, started_at: iso,
-          ended_at: pick(t, m.endedAt) || null,
-          distance_km: num(pick(t, m.distanceKm)),
-          duration_s: Math.round(num(pick(t, m.durationS)) || 0),
-          max_speed: num(pick(t, m.maxSpeed)),
-          soc_start: num(pick(t, m.socStart)),
-          soc_end: num(pick(t, m.socEnd)),
-        },
+        method: 'POST',
+        body: [{
+          vehicle_id: vehicleId,
+          started_at: started ? started.toISOString() : null,
+          ended_at: ended ? ended.toISOString() : null,
+          distance_km: km,
+          duration_s: num(seg.trackTime),
+          avg_speed: num(seg.averageSpeed),
+          max_speed: num(seg.maxSpeed),
+          energy_wh: num(seg.consumePower),
+        }],
+        prefer: 'return=minimal',
       });
-      added++;
+      n++;
     }
-    log('行程新增', added, '/', list.length);
   }
-  log('本轮完成');
+  log(`轨迹写入 ${n} 段`);
+  return n;
 }
 
-function haversine(a1, o1, a2, o2) {
-  const R = 6371000, r = Math.PI / 180;
-  const dA = (a2 - a1) * r, dO = (o2 - o1) * r;
-  const h = Math.sin(dA / 2) ** 2 + Math.cos(a1 * r) * Math.cos(a2 * r) * Math.sin(dO / 2) ** 2;
-  return 2 * R * Math.asin(Math.sqrt(h));
+/* ---------------- 主流程 ---------------- */
+
+async function runOnce() {
+  let token = DRY ? '' : await loadToken();
+  if (!token) {
+    token = await login();
+    log('登录成功');
+    if (!DRY) await saveToken(token);
+  }
+
+  let bikes;
+  try {
+    bikes = await wgCall('POST', '/userBike/queryBindingBike', {}, token);
+  } catch (e) {
+    if (String(e.code) === '100995' || /token|登录/.test(e.message)) {
+      token = await login(); // 旧 token 被顶掉：重登一次
+      if (!DRY) await saveToken(token);
+      bikes = await wgCall('POST', '/userBike/queryBindingBike', {}, token);
+    } else throw e;
+  }
+
+  const list = Array.isArray(bikes) ? bikes : bikes?.records || bikes?.list || [];
+  if (!list.length) throw new Error('账号下没有查到车辆');
+
+  if (DRY) {
+    const out = [];
+    for (const bike of list) {
+      let real = null;
+      try {
+        real = await wgCall('POST', '/bikeRealStatus/getVehRealStatus', { vin: bike.vin }, token);
+      } catch (e) {
+        log('实时状态接口失败：', e.message);
+      }
+      out.push({ bike, real });
+    }
+    console.log(JSON.stringify(out, null, 2));
+    return out;
+  }
+
+  for (const bike of list) {
+    let real = null;
+    try {
+      real = await wgCall('POST', '/bikeRealStatus/getVehRealStatus', { vin: bike.vin }, token);
+    } catch (e) {
+      log('实时状态接口失败，降级用快照：', e.message);
+    }
+    const m = mapBike(bike, real);
+    if (!m.vin) { log('跳过：没有 vin'); continue; }
+    const v = await ensureVehicle(m);
+    const st = await writeState(v.id, m);
+    log(`同步 ${m.vin} 电量 ${st.soc ?? '—'}% 续航 ${m.range_km ?? '—'}km 总里程 ${m.odo_km ?? '—'} 状态 ${st.online_state}`);
+    if (WITH_TRACKS) await syncTracks(v.id, m.vin, token);
+  }
+  return list;
 }
 
-/* ---------- 入口 ---------- */
-(async () => {
-  if (!DRY && (!SB() || !SKEY())) throw new Error('缺少 SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY');
-  await once();
-  if (LOOP > 0) {
-    log(`进入循环，每 ${LOOP}s 一次`);
-    setInterval(() => once().catch(e => log('本轮失败：', e.message)), LOOP * 1000);
+async function main() {
+  if (DRY) { await runOnce(); return; }
+  if (LOOP_SEC > 0) {
+    for (;;) {
+      try { await runOnce(); } catch (e) { log('失败：', e.message); }
+      await new Promise((r) => setTimeout(r, LOOP_SEC * 1000));
+    }
   }
-})().catch(e => { console.error('同步失败：', e.message); process.exit(1); });
+  await runOnce();
+}
+
+main().catch((e) => {
+  log('失败：', e.message);
+  process.exit(1);
+});
