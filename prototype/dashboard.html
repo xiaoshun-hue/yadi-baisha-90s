@@ -1,0 +1,362 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>白鲨 90S · 车主看板（原型）</title>
+<style>
+  :root{
+    --bg:#0a0e13; --card:#121821; --card2:#161e29; --line:#1f2937;
+    --txt:#e8eef6; --muted:#8493a5; --dim:#5b6979;
+    --green:#4ade80; --blue:#60a5fa; --orange:#fbbf24; --red:#f87171;
+    --r:18px;
+  }
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;padding:0}
+  body{
+    background:radial-gradient(1200px 600px at 50% -200px,#13202c 0%,var(--bg) 55%) no-repeat,var(--bg);
+    color:var(--txt);
+    font:15px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Noto Sans SC","Microsoft YaHei",sans-serif;
+    min-height:100vh; padding-bottom:86px;
+  }
+  .wrap{max-width:480px;margin:0 auto;padding:0 16px}
+  @media(min-width:900px){.wrap{max-width:960px}}
+  .demo-tip{
+    background:#221a08;color:#fbbf24;border:1px solid #453207;border-radius:12px;
+    font-size:12px;padding:8px 12px;margin:12px 0 4px;
+  }
+  /* 顶栏 */
+  header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:18px 0 6px}
+  .brand{display:flex;flex-direction:column;gap:2px}
+  .brand b{font-size:17px;letter-spacing:.3px}
+  .brand span{font-size:12px;color:var(--dim)}
+  .status{display:flex;align-items:center;gap:7px;font-size:12.5px;color:var(--muted);
+    background:var(--card);border:1px solid var(--line);border-radius:999px;padding:6px 11px}
+  .dot{width:8px;height:8px;border-radius:50%;background:var(--blue);box-shadow:0 0 0 4px rgba(96,165,250,.12)}
+  .dot.ble{background:var(--green);box-shadow:0 0 0 4px rgba(74,222,128,.14)}
+  .dot.off{background:var(--dim);box-shadow:0 0 0 4px rgba(91,105,121,.14)}
+  /* 卡片 */
+  .card{background:linear-gradient(180deg,var(--card2),var(--card));border:1px solid var(--line);
+    border-radius:var(--r);padding:16px}
+  .grid{display:grid;gap:12px}
+  .cols-2{grid-template-columns:1fr 1fr}
+  .label{font-size:12px;color:var(--dim);letter-spacing:.4px}
+  .val{font-size:15px;font-weight:600}
+  .sub{font-size:12px;color:var(--muted)}
+  /* 主卡：电量 */
+  .hero{display:grid;grid-template-columns:132px 1fr;gap:16px;align-items:center;margin-top:14px}
+  .ring{position:relative;width:132px;height:132px}
+  .ring svg{transform:rotate(-90deg)}
+  .ring .center{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center}
+  .ring .num{font-size:34px;font-weight:700;letter-spacing:-1px;line-height:1}
+  .ring .num i{font-size:15px;font-style:normal;color:var(--muted);margin-left:1px}
+  .ring .cap{font-size:11.5px;color:var(--dim);margin-top:5px}
+  .kv{display:flex;flex-direction:column;gap:9px}
+  .kv-row{display:flex;align-items:baseline;justify-content:space-between;border-bottom:1px dashed rgba(255,255,255,.05);padding-bottom:8px}
+  .kv-row:last-child{border:0;padding:0}
+  .kv-row .k{font-size:12.5px;color:var(--muted)}
+  .kv-row .v{font-size:15px;font-weight:600;font-variant-numeric:tabular-nums}
+  /* 锁车卡 */
+  .lock{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+  .lock .ico{width:42px;height:42px;border-radius:13px;display:grid;place-items:center;
+    background:rgba(74,222,128,.1);border:1px solid rgba(74,222,128,.25);font-size:19px}
+  .btns{display:flex;gap:8px;flex-wrap:wrap}
+  .lock .btns{width:100%;margin-top:12px}
+  .lock .btns button{flex:1 1 0;min-width:88px}
+  button{font-family:inherit;cursor:pointer;border-radius:12px;border:1px solid var(--line);
+    background:#1b2430;color:var(--txt);font-size:13px;padding:9px 14px;transition:.15s}
+  button:active{transform:scale(.97)}
+  button.primary{background:rgba(74,222,128,.14);border-color:rgba(74,222,128,.35);color:#b8f7cf}
+  button:disabled{opacity:.38;cursor:not-allowed}
+  button.ghost{background:transparent}
+  /* 图表 */
+  .chart-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px}
+  .seg{display:flex;background:#0e141c;border:1px solid var(--line);border-radius:10px;padding:2px}
+  .seg button{border:0;background:transparent;font-size:12px;padding:5px 10px;border-radius:8px;color:var(--muted)}
+  .seg button.on{background:#1e2a38;color:var(--txt)}
+  svg#spark{width:100%;height:132px;display:block}
+  /* 地图占位 */
+  .map{position:relative;height:180px;border-radius:14px;overflow:hidden;background:#0c131b;border:1px solid var(--line)}
+  .map .grid-l{position:absolute;inset:0;background-image:
+      linear-gradient(rgba(255,255,255,.05) 1px,transparent 1px),
+      linear-gradient(90deg,rgba(255,255,255,.05) 1px,transparent 1px);
+    background-size:28px 28px}
+  .map .pin{position:absolute;left:50%;top:52%;transform:translate(-50%,-50%);display:flex;flex-direction:column;align-items:center}
+  .map .pin .p{width:12px;height:12px;border-radius:50%;background:var(--blue);box-shadow:0 0 0 8px rgba(96,165,250,.12),0 0 22px rgba(96,165,250,.55)}
+  .map .pin .t{font-size:11px;color:var(--muted);margin-top:8px;background:#0c131be6;padding:3px 8px;border-radius:8px;border:1px solid var(--line)}
+  .map .badge{position:absolute;left:10px;top:10px;font-size:11px;color:var(--muted);background:#0c131be6;
+    border:1px solid var(--line);padding:4px 8px;border-radius:8px}
+  /* 告警 */
+  .alert{display:flex;gap:11px;padding:11px 0;border-bottom:1px solid rgba(255,255,255,.045)}
+  .alert:last-child{border:0;padding-bottom:0}
+  .alert .dot2{width:7px;height:7px;border-radius:50%;margin-top:7px;flex:0 0 7px;background:var(--orange)}
+  .alert .dot2.red{background:var(--red)} .alert .dot2.blue{background:var(--blue)}
+  .alert .tt{font-size:13.5px;font-weight:600}
+  .alert .ms{font-size:12px;color:var(--muted);margin-top:2px}
+  .alert .tm{font-size:11.5px;color:var(--dim);margin-left:auto;white-space:nowrap}
+  /* 开关 */
+  .sw{width:42px;height:24px;border-radius:999px;background:#26313f;position:relative;border:1px solid var(--line);flex:0 0 42px}
+  .sw::after{content:"";position:absolute;left:3px;top:2px;width:18px;height:18px;border-radius:50%;background:#8b9cb0;transition:.18s}
+  .sw.on{background:rgba(74,222,128,.22);border-color:rgba(74,222,128,.4)}
+  .sw.on::after{left:20px;background:var(--green)}
+  .pref{display:flex;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid rgba(255,255,255,.045)}
+  .pref:last-child{border:0}
+  .pref .n{font-size:13.5px}
+  .pref .c{font-size:11.5px;color:var(--dim);margin-left:auto;margin-right:2px}
+  /* 底栏 */
+  nav{position:fixed;left:0;right:0;bottom:0;background:#0b1017ee;backdrop-filter:blur(14px);
+    border-top:1px solid var(--line);padding:9px 0 max(9px,env(safe-area-inset-bottom))}
+  nav .inner{max-width:480px;margin:0 auto;display:grid;grid-template-columns:repeat(5,1fr);text-align:center}
+  nav a{color:var(--dim);text-decoration:none;font-size:11px;display:flex;flex-direction:column;gap:3px;align-items:center}
+  nav a .g{font-size:17px;line-height:1}
+  nav a.on{color:var(--green)}
+  .sec-title{display:flex;align-items:center;justify-content:space-between;margin:22px 2px 10px}
+  .sec-title b{font-size:13.5px;letter-spacing:.3px}
+  .sec-title span{font-size:12px;color:var(--dim)}
+  .warn{font-size:11.5px;color:var(--dim);margin-top:10px;line-height:1.6}
+  .kwh{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:12px}
+  .kwh div{background:#0e141c;border:1px solid var(--line);border-radius:12px;padding:9px 10px}
+  .kwh .v{font-size:16px;font-weight:600;font-variant-numeric:tabular-nums}
+  .kwh .k{font-size:11px;color:var(--dim);margin-top:2px}
+  .fade{animation:fade .45s ease both}
+  @keyframes fade{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <div class="demo-tip">原型演示 · 全部为假数据，用于确认布局与交互，未连接任何真实车辆</div>
+
+  <header>
+    <div class="brand">
+      <b>白鲨 90S</b>
+      <span>苏A·D3F82 · 累计 1,203.4 km</span>
+    </div>
+    <div class="status" id="status">
+      <i class="dot" id="dot"></i><span id="statusText">在线云端</span>
+    </div>
+  </header>
+
+  <!-- 电量主卡 -->
+  <section class="card fade" style="margin-top:14px">
+    <div class="hero">
+      <div class="ring">
+        <svg width="132" height="132" viewBox="0 0 132 132">
+          <circle cx="66" cy="66" r="56" fill="none" stroke="#1e2733" stroke-width="11"/>
+          <circle id="arc" cx="66" cy="66" r="56" fill="none" stroke="url(#g1)" stroke-width="11"
+                  stroke-linecap="round" stroke-dasharray="351.9" stroke-dashoffset="77"/>
+          <defs>
+            <linearGradient id="g1" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#4ade80"/><stop offset="100%" stop-color="#22d3ee"/>
+            </linearGradient>
+          </defs>
+        </svg>
+        <div class="center"><div class="num" id="socNum">78<i>%</i></div><div class="cap">剩余 ≈ 46 km</div></div>
+      </div>
+      <div class="kv">
+        <div class="kv-row"><span class="k">电池电压</span><span class="v">52.3 V</span></div>
+        <div class="kv-row"><span class="k">电池温度</span><span class="v">26.1 ℃</span></div>
+        <div class="kv-row"><span class="k">今日骑行</span><span class="v">8.6 km · 3 段</span></div>
+        <div class="kv-row"><span class="k">数据时间</span><span class="v" id="dataTime">14:32</span></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 控制 -->
+  <section class="card fade" style="margin-top:12px">
+    <div class="lock">
+      <div style="display:flex;align-items:center;gap:12px">
+        <div class="ico" id="lockIco">🔒</div>
+        <div>
+          <div class="val" id="lockText">已上锁</div>
+          <div class="sub">14:02 由你上锁 · 已写审计</div>
+        </div>
+      </div>
+      <div class="btns">
+        <button class="primary" id="btnUnlock">解锁</button>
+        <button id="btnFind">寻车</button>
+        <button id="btnSeat">座桶</button>
+      </div>
+    </div>
+    <div class="warn">只会调用原厂 App 已开放的四个动作（上锁/解锁/寻车闪灯鸣笛/座桶），不下发任何其他指令；离线时按钮自动禁用。</div>
+  </section>
+
+  <!-- 曲线 -->
+  <div class="sec-title"><b>近 24 小时电量</b><span>充电段已高亮</span></div>
+  <section class="card fade">
+    <div class="chart-head">
+      <div class="sub">52.3 V · 最低 61% · 最高 88%</div>
+      <div class="seg">
+        <button class="on">24h</button><button>7d</button><button>30d</button>
+      </div>
+    </div>
+    <svg id="spark" viewBox="0 0 600 160" preserveAspectRatio="none"></svg>
+  </section>
+
+  <!-- 地图 -->
+  <div class="sec-title"><b>最后位置</b><span>3 分钟前 · 精度 12 m</span></div>
+  <section class="card fade" style="padding:10px">
+    <div class="map">
+      <div class="grid-l"></div>
+      <div class="badge">OpenStreetMap · 离线时保留最后点位</div>
+      <div class="pin"><div class="p"></div><div class="t">麻园路 · 停车点</div></div>
+    </div>
+    <div class="btns" style="margin-top:10px">
+      <button class="ghost">查看轨迹</button>
+      <button class="ghost">新增围栏</button>
+      <button class="ghost">导出 GPX</button>
+    </div>
+  </section>
+
+  <!-- 告警 -->
+  <div class="sec-title"><b>最近告警</b><span>2 条未读</span></div>
+  <section class="card fade">
+    <div class="alert">
+      <i class="dot2 red"></i>
+      <div><div class="tt">异动告警</div><div class="ms">上锁状态下位置偏移 38 m · 麻园路</div></div>
+      <div class="tm">14:32</div>
+    </div>
+    <div class="alert">
+      <i class="dot2"></i>
+      <div><div class="tt">低电量提醒</div><div class="ms">电量 18%，剩余约 11 km</div></div>
+      <div class="tm">09:10</div>
+    </div>
+    <div class="alert">
+      <i class="dot2 blue"></i>
+      <div><div class="tt">充电完成</div><div class="ms">充电 3.2 h · 0.72 kWh · 自动统计</div></div>
+      <div class="tm">昨天 22:41</div>
+    </div>
+  </section>
+
+  <!-- 告警设置 -->
+  <div class="sec-title"><b>告警开关</b><span>Bark · 企业微信</span></div>
+  <section class="card fade" id="prefs">
+    <div class="pref"><span class="n">异动 / 位移</span><span class="c">Bark</span><div class="sw on"></div></div>
+    <div class="pref"><span class="n">低电量（20%）</span><span class="c">Bark</span><div class="sw on"></div></div>
+    <div class="pref"><span class="n">充电完成</span><span class="c">企微</span><div class="sw on"></div></div>
+    <div class="pref"><span class="n">离线超时（30 分钟）</span><span class="c">Bark</span><div class="sw on"></div></div>
+    <div class="pref"><span class="n">忘锁车（10 分钟）</span><span class="c">Bark</span><div class="sw on"></div></div>
+    <div class="pref"><span class="n">长时间骑行（60 分钟）</span><span class="c">—</span><div class="sw"></div></div>
+    <div class="pref"><span class="n">超速提示（25 km/h）</span><span class="c">—</span><div class="sw"></div></div>
+  </section>
+
+  <!-- 本周 -->
+  <div class="sec-title"><b>本周</b><span>比上周多骑 4.2 km</span></div>
+  <section class="card fade">
+    <div class="kwh">
+      <div><div class="v">21.4</div><div class="k">里程 km</div></div>
+      <div><div class="v">7</div><div class="k">骑行次数</div></div>
+      <div><div class="v">2.1</div><div class="k">骑行小时</div></div>
+    </div>
+    <div class="kwh">
+      <div><div class="v">0.46</div><div class="k">耗电 kWh</div></div>
+      <div><div class="v">3</div><div class="k">充电次数</div></div>
+      <div><div class="v">6.2</div><div class="k">充电小时</div></div>
+    </div>
+    <div class="warn">耗电与电压趋势为数据推演，仅用于观察电池衰减，不干预 BMS、不构成维修结论。</div>
+  </section>
+
+  <!-- 保养 -->
+  <div class="sec-title"><b>保养提醒</b><span>按里程触发</span></div>
+  <section class="card fade">
+    <div class="pref"><span class="n">刹车检查</span><span class="c">还差 96 km</span><button class="ghost" style="padding:5px 10px;font-size:12px">已做</button></div>
+    <div class="pref"><span class="n">轮胎检查</span><span class="c" style="color:var(--orange)">超期 12 天</span><button class="ghost" style="padding:5px 10px;font-size:12px">已做</button></div>
+    <div class="pref"><span class="n">电池检查</span><span class="c">还差 21 天</span><button class="ghost" style="padding:5px 10px;font-size:12px">已做</button></div>
+  </section>
+
+  <div class="warn" style="margin:18px 2px 0">
+    原型不含任何真实控制实现。真实版本中：所有控制类操作需二次确认 + PIN，离线禁用，并写入不可修改的审计日志。
+  </div>
+</div>
+
+<nav>
+  <div class="inner">
+    <a class="on"><span class="g">◉</span>总览</a>
+    <a><span class="g">⌖</span>轨迹</a>
+    <a><span class="g">▤</span>报表</a>
+    <a><span class="g">⚙</span>车况</a>
+    <a><span class="g">☰</span>我的</a>
+  </div>
+</nav>
+
+<script>
+/* ---------- 假数据 ---------- */
+const SOC = 78, C = 2 * Math.PI * 56;
+document.getElementById('arc').setAttribute('stroke-dashoffset', String(C * (1 - SOC / 100)));
+document.getElementById('socNum').innerHTML = SOC + '<i>%</i>';
+
+// 24h 曲线：夜间慢降、午间充电
+const pts = [];
+let v = 88;
+for (let i = 0; i < 48; i++) {
+  const h = (i * 0.5 + 0) % 24;
+  if (h >= 13 && h <= 15) v += 1.9;          // 充电
+  else v -= 0.28 + Math.sin(i) * 0.06;        // 骑行耗电
+  v = Math.max(60, Math.min(92, v));
+  pts.push(v);
+}
+const W = 600, H = 160, pad = 8;
+const max = 95, min = 55;
+const x = i => pad + (W - pad * 2) * (i / (pts.length - 1));
+const y = val => pad + (H - pad * 2) * (1 - (val - min) / (max - min));
+
+let line = '', area = '';
+pts.forEach((val, i) => { line += (i ? 'L' : 'M') + x(i).toFixed(1) + ' ' + y(val).toFixed(1) + ' '; });
+area = line + `L${x(pts.length - 1)} ${H - pad} L${x(0)} ${H - pad} Z`;
+
+// 充电时段高亮区（13:00-15:00 → 第 26-30 个点）
+const cx1 = x(26), cx2 = x(30);
+document.getElementById('spark').innerHTML = `
+  <defs>
+    <linearGradient id="ga" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#4ade80" stop-opacity=".28"/>
+      <stop offset="100%" stop-color="#4ade80" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="gl" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#22d3ee"/><stop offset="100%" stop-color="#4ade80"/>
+    </linearGradient>
+  </defs>
+  <rect x="${cx1}" y="0" width="${cx2 - cx1}" height="${H}" fill="#4ade80" opacity=".07"/>
+  <path d="${area}" fill="url(#ga)"/>
+  <path d="${line}" fill="none" stroke="url(#gl)" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="${x(pts.length - 1)}" cy="${y(pts[pts.length - 1])}" r="4.5" fill="#4ade80"/>
+  <circle cx="${x(pts.length - 1)}" cy="${y(pts[pts.length - 1])}" r="9" fill="#4ade80" opacity=".18"/>
+`;
+
+/* ---------- 交互：三态演示 ---------- */
+const dot = document.getElementById('dot');
+const statusText = document.getElementById('statusText');
+const buttons = ['btnUnlock', 'btnFind', 'btnSeat'].map(id => document.getElementById(id));
+let state = 1; // 0 ble / 1 cloud / 2 offline
+function applyState() {
+  dot.className = 'dot' + (state === 0 ? ' ble' : state === 2 ? ' off' : '');
+  statusText.textContent = state === 0 ? '蓝牙近场' : state === 2 ? '离线 · 2 小时前' : '在线云端';
+  buttons.forEach(b => b.disabled = state === 2);
+  document.querySelector('.warn').textContent = state === 2
+    ? '车辆离线，控制类按钮已禁用；页面显示最后一次上报（离线后仍保留最后点位）。'
+    : '只会调用原厂 App 已开放的四个动作（上锁/解锁/寻车闪灯鸣笛/座桶），不下发任何其他指令；离线时按钮自动禁用。';
+}
+document.getElementById('status').onclick = () => { state = (state + 1) % 3; applyState(); };
+applyState();
+
+let locked = true;
+document.getElementById('btnUnlock').onclick = () => {
+  locked = !locked;
+  document.getElementById('lockIco').textContent = locked ? '🔒' : '🔓';
+  document.getElementById('lockText').textContent = locked ? '已上锁' : '未上锁';
+  document.getElementById('btnUnlock').textContent = locked ? '解锁' : '上锁';
+};
+const prefs = document.querySelectorAll('.pref .sw');
+prefs.forEach(s => s.onclick = () => s.classList.toggle('on'));
+document.querySelectorAll('.seg button').forEach(b => b.onclick = () => {
+  document.querySelectorAll('.seg button').forEach(o => o.classList.remove('on'));
+  b.classList.add('on');
+});
+document.querySelectorAll('nav a').forEach(a => a.onclick = e => {
+  e.preventDefault();
+  document.querySelectorAll('nav a').forEach(o => o.classList.remove('on'));
+  a.classList.add('on');
+});
+</script>
+</body>
+</html>
